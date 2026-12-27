@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import json
 import os
 
@@ -12,6 +13,7 @@ from app.api.accounts import router as accounts_router
 from app.api.tracking import router as tracking_router
 from app.api.dashboard import router as dashboard_router
 from app.api.ai_agents import router as ai_agents_router
+from app.mcp_server import create_mcp_http_app, mcp as mcp_server
 
 # --------------------------------------------------
 # Load Environment Variables
@@ -22,10 +24,19 @@ load_dotenv()
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN")
 
 # --------------------------------------------------
-# FastAPI App
+# FastAPI App + MCP Streamable HTTP Lifespan
 # --------------------------------------------------
 
-app = FastAPI(title="ReplyLink API")
+mcp_http_app = create_mcp_http_app()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async with mcp_server.session_manager.run():
+        yield
+
+
+app = FastAPI(title="ReplyLink API", lifespan=lifespan)
 
 # Configure CORS
 app.add_middleware(
@@ -182,3 +193,9 @@ async def receive_webhook(request: Request):
     return {
         "status": "received"
     }
+
+
+# --------------------------------------------------
+# Mount MCP Server (Streamable HTTP at /mcp)
+# --------------------------------------------------
+app.mount("/", mcp_http_app)
