@@ -3,19 +3,17 @@ ReplyLink MCP Server
 ====================
 
 Exposes ReplyLink's Instagram automation, knowledge base, lead tracking,
-and AI agent configuration to external MCP clients (Claude Desktop, Cursor,
-Antigravity, etc.).
+contacts, paused chats (human handoffs), and AI agent configuration to
+external MCP clients (claude.ai, Claude Desktop, Cursor, Antigravity, etc.).
 
 Supports two transports using the exact same tools/resources/prompts:
 1. Streamable HTTP (`/mcp` mounted inside FastAPI in `app/main.py`)
-   - Protected by Bearer token auth (`ReplyLinkTokenVerifier`):
-     accepts either a Supabase user JWT or a static `MCP_API_TOKEN`
-     (paired with `REPLYLINK_USER_ID` for local/CLI testing).
+   - Supports OAuth 2.1 + PKCE + Dynamic Client Registration (for claude.ai web)
+   - Also accepts `MCP_API_TOKEN` or Supabase JWT Bearer tokens
 2. `stdio` (`python -m app.mcp_server`)
    - Ideal for local desktop AI clients; uses `REPLYLINK_USER_ID` from `.env`.
 """
 
-import hmac
 import json
 import os
 from typing import Any, Optional
@@ -24,13 +22,23 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.provider import AccessToken, TokenVerifier
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import (
+    AuthSettings,
+    ClientRegistrationOptions,
+    RevocationOptions,
+)
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import Response
 
+from app.mcp_oauth import DEFAULT_SCOPE, ReplyLinkOAuthProvider
 from app.repositories.automation_repository import AutomationRepository
-from app.schemas.automation import AutomationUpdate
+from app.schemas.automation import (
+    AutomationCreate,
+    AutomationUpdate,
+    BuilderStateSchema,
+)
 from app.services import knowledge_service
 from app.services.supabase_service import supabase
 
@@ -40,49 +48,8 @@ _STDIO_MODE = False
 
 
 # ---------------------------------------------------------------------------
-# 1. Authentication & Tenant Resolution
+# 1. Tenant Resolution & Auth/Transport Configuration
 # ---------------------------------------------------------------------------
-
-class ReplyLinkTokenVerifier(TokenVerifier):
-    """
-    Verifies incoming HTTP Bearer tokens for the `/mcp` endpoint.
-
-    Resolution order:
-    1. Optional static dev/API token (`MCP_API_TOKEN` + `REPLYLINK_USER_ID` in `.env`).
-    2. Standard Supabase Auth JWT (`supabase.auth.get_user(token)`).
-    """
-
-    async def verify_token(self, token: str) -> AccessToken | None:
-        if not token:
-            return None
-
-        configured_api_token = os.getenv("MCP_API_TOKEN")
-        configured_user_id = os.getenv("REPLYLINK_USER_ID")
-
-        if configured_api_token and configured_user_id:
-            if hmac.compare_digest(token, configured_api_token):
-                return AccessToken(
-                    token=token,
-                    client_id=configured_user_id,
-                    subject=configured_user_id,
-                    scopes=["replylink"],
-                )
-
-        try:
-            user_response = supabase.auth.get_user(token)
-            if user_response and user_response.user:
-                user_id = str(user_response.user.id)
-                return AccessToken(
-                    token=token,
-                    client_id=user_id,
-                    subject=user_id,
-                    scopes=["replylink"],
-                )
-        except Exception as exc:
-            print(f"[MCP Auth] Supabase token verification failed: {exc}")
-
-        return None
-
 
 def _resolve_user_id() -> str:
     """
@@ -111,8 +78,15 @@ def _build_auth_settings() -> AuthSettings:
     return AuthSettings(
         issuer_url=backend_url,
         resource_server_url=f"{backend_url}/mcp",
-        required_scopes=["replylink"],
+        required_scopes=[DEFAULT_SCOPE],
+        scopes_supported=[DEFAULT_SCOPE],
         validate_token_resource=False,
+        client_registration_options=ClientRegistrationOptions(
+            enabled=True,
+            valid_scopes=[DEFAULT_SCOPE],
+            default_scopes=[DEFAULT_SCOPE],
+        ),
+        revocation_options=RevocationOptions(enabled=True),
     )
 
 
@@ -127,6 +101,7 @@ def _build_transport_security() -> TransportSecuritySettings:
         "http://localhost:*",
         "http://[::1]:*",
         "http://testserver",
+        "https://claude.ai",
     ]
 
     backend_url = os.getenv("BACKEND_URL", "").strip()
@@ -153,24 +128,33 @@ def _build_transport_security() -> TransportSecuritySettings:
 
 
 # ---------------------------------------------------------------------------
-# 2. MCP Server Instance
+# 2. MCP Server Instance & OAuth Login Route
 # ---------------------------------------------------------------------------
+
+oauth_provider = ReplyLinkOAuthProvider()
 
 mcp = MCPServer(
     name="ReplyLink",
     title="ReplyLink Instagram Automation MCP",
     description=(
         "Manage Instagram DM/comment automations, search the business knowledge base, "
-        "inspect captured leads, and audit AI agent configuration."
+        "inspect captured leads & contacts, manage paused chats, and configure AI agents."
     ),
     instructions=(
         "Use these tools to inspect and manage the authenticated user's ReplyLink "
-        "Instagram automations, knowledge base FAQs, leads, and AI DM agent settings."
+        "Instagram automations, knowledge base FAQs, leads, contacts, paused chats, "
+        "and AI DM agent settings."
     ),
-    version="1.0.0",
-    token_verifier=ReplyLinkTokenVerifier(),
+    version="1.1.0",
+    auth_server_provider=oauth_provider,
     auth=_build_auth_settings(),
 )
+
+
+@mcp.custom_route("/mcp/oauth/login", methods=["GET", "POST"])
+async def mcp_oauth_login(request: Request) -> Response:
+    """ReplyLink sign-in form for OAuth 2.1 authorization requests."""
+    return await oauth_provider.handle_login_page(request)
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +214,74 @@ def list_automations(include_inactive: bool = True) -> dict[str, Any]:
             }
         )
     return {"automations": results, "total": len(results)}
+
+
+@mcp.tool()
+def create_automation(
+    name: str,
+    keywords: list[str],
+    opening_message: str,
+    final_link: str = "",
+    final_message: str = "Here is the link you requested!",
+    automation_type: str = "auto_dm_comments",
+    public_reply_enabled: bool = False,
+    public_replies: Optional[list[str]] = None,
+    button_label: str = "Send me the link",
+    final_link_label: str = "Open Link",
+    activate_immediately: bool = False,
+) -> dict[str, Any]:
+    """
+    Create a new Instagram automation (comment-to-DM, story reply, or DM reply).
+    Defaults to Draft unless `activate_immediately=True`.
+    """
+    user_id = _resolve_user_id()
+    cleaned_keywords = [k.strip() for k in keywords if k and k.strip()]
+    if not cleaned_keywords:
+        raise ToolError("At least one non-empty keyword is required.")
+
+    allowed_types = {"auto_dm_comments", "auto_reply_story", "auto_reply_dm"}
+    if automation_type not in allowed_types:
+        raise ToolError(
+            f"Unsupported automation_type '{automation_type}'. Use one of: {sorted(allowed_types)}."
+        )
+
+    builder_config = BuilderStateSchema(
+        automationName=name,
+        postSelection="all",
+        keywordType="specific",
+        keywords=cleaned_keywords,
+        publicReplyEnabled=public_reply_enabled,
+        publicReplies=public_replies or ["Check your DMs!"],
+        openingMessageEnabled=True,
+        openingMessage=opening_message,
+        buttonLabel=button_label,
+        askToFollowEnabled=False,
+        askToFollowMessage="Please follow us first to unlock the link!",
+        profileButtonLabel="View Profile",
+        imFollowingButtonLabel="I'm Following",
+        finalMessage=final_message,
+        finalLink=final_link,
+        finalLinkLabel=final_link_label,
+    )
+    payload = AutomationCreate(
+        name=name,
+        automation_type=automation_type,
+        status="Active" if activate_immediately else "Draft",
+        config=builder_config,
+        active=activate_immediately,
+    )
+    created = AutomationRepository.create_automation(user_id, payload)
+    if not created:
+        raise ToolError("Failed to create automation.")
+
+    return {
+        "id": created.get("id"),
+        "name": created.get("name"),
+        "automation_type": created.get("automation_type"),
+        "status": created.get("status"),
+        "active": created.get("active"),
+        "keyword": created.get("keyword"),
+    }
 
 
 @mcp.tool()
@@ -307,16 +359,85 @@ def list_leads(status: Optional[str] = None, limit: int = 20) -> dict[str, Any]:
     """
     user_id = _resolve_user_id()
     clamped_limit = max(1, min(limit, 100))
-    query = (
-        supabase.table("leads")
-        .select("*")
-        .eq("user_id", user_id)
-    )
+    query = supabase.table("leads").select("*").eq("user_id", user_id)
     if status:
         query = query.eq("status", status)
     response = query.order("created_at", desc=True).limit(clamped_limit).execute()
     leads = response.data or []
     return {"leads": leads, "total": len(leads)}
+
+
+@mcp.tool()
+def list_contacts(limit: int = 25) -> dict[str, Any]:
+    """
+    List Instagram users who interacted with the user's ReplyLink automations
+    along with their source (Comment, Story Reply, DM, AI Agent) and message counts.
+    """
+    user_id = _resolve_user_id()
+    clamped_limit = max(1, min(limit, 100))
+
+    autos_res = (
+        supabase.table("automations")
+        .select("id, automation_type")
+        .eq("user_id", user_id)
+        .execute()
+    )
+    automations = autos_res.data or []
+    if not automations:
+        return {"contacts": [], "total": 0}
+
+    account_res = (
+        supabase.table("connected_accounts")
+        .select("instagram_username")
+        .eq("user_id", user_id)
+        .execute()
+    )
+    business_username = (
+        account_res.data[0].get("instagram_username") if account_res.data else None
+    )
+
+    auto_types = {a["id"]: a.get("automation_type") for a in automations}
+    runs_res = (
+        supabase.table("automation_runs")
+        .select("automation_id, username, created_at")
+        .in_("automation_id", list(auto_types.keys()))
+        .order("created_at", desc=False)
+        .execute()
+    )
+
+    source_labels = {
+        "auto_dm_comments": "Comment",
+        "auto_reply_story": "Story Reply",
+        "auto_reply_dm": "DM",
+        "dm_reply": "DM",
+        "ai_agent": "AI Agent",
+    }
+
+    contacts_map: dict[str, dict[str, Any]] = {}
+    for run in runs_res.data or []:
+        username = run.get("username")
+        if not username or username == business_username:
+            continue
+        source = source_labels.get(auto_types.get(run.get("automation_id")), "Unknown")
+        if username not in contacts_map:
+            contacts_map[username] = {
+                "username": username,
+                "handle": f"@{username}",
+                "source": source,
+                "first_contact": run.get("created_at"),
+                "last_active": run.get("created_at"),
+                "messages": 1,
+            }
+        else:
+            contacts_map[username]["messages"] += 1
+            contacts_map[username]["last_active"] = run.get("created_at")
+
+    contacts = sorted(
+        contacts_map.values(),
+        key=lambda c: c.get("last_active") or "",
+        reverse=True,
+    )[:clamped_limit]
+    return {"contacts": contacts, "total": len(contacts)}
 
 
 @mcp.tool()
@@ -332,6 +453,152 @@ def get_ai_agent_config(instagram_account_id: Optional[str] = None) -> dict[str,
     response = query.execute()
     agents = response.data or []
     return {"agents": agents, "total": len(agents)}
+
+
+@mcp.tool()
+def update_ai_agent_config(
+    instagram_account_id: str,
+    is_active: Optional[bool] = None,
+    persona: Optional[str] = None,
+    fallback_message: Optional[str] = None,
+    cal_booking_link: Optional[str] = None,
+    config_updates: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """
+    Update the AI DM agent settings for one of the user's connected Instagram accounts.
+    Only fields provided are changed; existing settings are preserved.
+    """
+    user_id = _resolve_user_id()
+
+    account_check = (
+        supabase.table("connected_accounts")
+        .select("instagram_account_id")
+        .eq("user_id", user_id)
+        .eq("instagram_account_id", instagram_account_id)
+        .execute()
+    )
+    if not account_check.data:
+        raise ToolError(
+            f"Connected Instagram account '{instagram_account_id}' not found for current user."
+        )
+
+    existing_res = (
+        supabase.table("ai_agents")
+        .select("*")
+        .eq("user_id", user_id)
+        .eq("instagram_account_id", instagram_account_id)
+        .execute()
+    )
+    existing = existing_res.data[0] if existing_res.data else {}
+
+    merged_config = dict(existing.get("config") or {})
+    if config_updates:
+        merged_config.update(config_updates)
+
+    payload = {
+        "user_id": user_id,
+        "instagram_account_id": instagram_account_id,
+        "is_active": is_active if is_active is not None else existing.get("is_active", False),
+        "persona": (
+            persona
+            if persona is not None
+            else existing.get("persona", "You are a helpful and polite sales assistant.")
+        ),
+        "fallback_message": (
+            fallback_message
+            if fallback_message is not None
+            else existing.get(
+                "fallback_message",
+                "I'm having trouble understanding right now. Please try again later.",
+            )
+        ),
+        "cal_booking_link": (
+            cal_booking_link
+            if cal_booking_link is not None
+            else existing.get("cal_booking_link", "")
+        ),
+        "config": merged_config,
+    }
+
+    if existing.get("id"):
+        res = (
+            supabase.table("ai_agents")
+            .update(payload)
+            .eq("id", existing["id"])
+            .eq("user_id", user_id)
+            .execute()
+        )
+    else:
+        res = supabase.table("ai_agents").insert(payload).execute()
+
+    return res.data[0] if res.data else payload
+
+
+@mcp.tool()
+def list_paused_chats(instagram_account_id: Optional[str] = None) -> dict[str, Any]:
+    """
+    List Instagram DM conversations currently paused for human handoff.
+    """
+    user_id = _resolve_user_id()
+    query = supabase.table("paused_chats").select("*").eq("user_id", user_id)
+    if instagram_account_id:
+        query = query.eq("instagram_account_id", instagram_account_id)
+    response = query.execute()
+    paused = response.data or []
+    return {"paused_chats": paused, "total": len(paused)}
+
+
+@mcp.tool()
+def pause_chat(instagram_account_id: str, sender_id: str) -> dict[str, Any]:
+    """
+    Pause automated AI DM replies for a specific Instagram sender (human handoff).
+    """
+    user_id = _resolve_user_id()
+    existing = (
+        supabase.table("paused_chats")
+        .select("id")
+        .eq("user_id", user_id)
+        .eq("instagram_account_id", instagram_account_id)
+        .eq("sender_id", sender_id)
+        .execute()
+    )
+    if existing.data:
+        return {
+            "paused": True,
+            "instagram_account_id": instagram_account_id,
+            "sender_id": sender_id,
+            "already_paused": True,
+        }
+
+    supabase.table("paused_chats").insert(
+        {
+            "user_id": user_id,
+            "instagram_account_id": instagram_account_id,
+            "sender_id": sender_id,
+        }
+    ).execute()
+    return {
+        "paused": True,
+        "instagram_account_id": instagram_account_id,
+        "sender_id": sender_id,
+        "already_paused": False,
+    }
+
+
+@mcp.tool()
+def resume_chat(instagram_account_id: str, sender_id: str) -> dict[str, Any]:
+    """
+    Resume automated AI DM replies for a previously paused Instagram sender.
+    """
+    user_id = _resolve_user_id()
+    supabase.table("paused_chats").delete().eq("user_id", user_id).eq(
+        "instagram_account_id", instagram_account_id
+    ).eq("sender_id", sender_id).execute()
+    return {
+        "paused": False,
+        "instagram_account_id": instagram_account_id,
+        "sender_id": sender_id,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +653,7 @@ def audit_automations(focus_area: str = "conversions") -> str:
     return (
         f"Please audit my ReplyLink Instagram setup with a focus on '{focus_area}'.\n"
         "1. Call `get_dashboard_stats` and `list_automations` to review performance.\n"
-        "2. Call `get_ai_agent_config` to inspect my AI DM persona and handoff rules.\n"
+        "2. Call `get_ai_agent_config` and `list_paused_chats` to inspect AI DM behavior.\n"
         "3. Summarize top-performing vs. underperforming automations and recommend "
         "concrete improvements to keywords, opening DMs, or knowledge base coverage."
     )
@@ -398,7 +665,8 @@ def audit_automations(focus_area: str = "conversions") -> str:
 
 def create_mcp_http_app():
     """
-    Builds the Starlette Streamable HTTP ASGI sub-app served at `/mcp`.
+    Builds the Starlette Streamable HTTP ASGI sub-app served at `/mcp`
+    along with OAuth 2.1 discovery/authorize/token/register/revoke routes.
     Must be created before FastAPI lifespan starts `mcp.session_manager.run()`.
     """
     return mcp.streamable_http_app(
