@@ -378,6 +378,98 @@ async def test_oauth_2_1_pkce_full_flow_for_claude_web(mcp_auth_env, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_oauth_google_login_flow_for_claude_web(mcp_auth_env, monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("BACKEND_URL", "http://testserver")
+
+    async def _fake_google_exchange(auth_code: str, code_verifier: str) -> str:
+        assert auth_code == "supa-google-code-1"
+        assert len(code_verifier) > 20
+        return "google-user-456"
+
+    monkeypatch.setattr(
+        mcp_module.oauth_provider,
+        "_exchange_supabase_pkce_code",
+        _fake_google_exchange,
+    )
+
+    oauth_app = _build_fresh_mcp_test_app()
+    async with mcp_module.mcp.session_manager.run():
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=oauth_app),
+            base_url="http://testserver",
+            follow_redirects=False,
+        ) as client:
+            reg_res = await client.post(
+                "/register",
+                json={
+                    "client_name": "Claude Web",
+                    "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "client_secret_post",
+                },
+            )
+            reg_data = reg_res.json()
+            client_id = reg_data["client_id"]
+            client_secret = reg_data["client_secret"]
+
+            code_verifier = "google-pkce-verifier-string-with-sufficient-length-1234"
+            code_challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
+                .rstrip(b"=")
+                .decode()
+            )
+            auth_res = await client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                    "code_challenge": code_challenge,
+                    "code_challenge_method": "S256",
+                    "state": "claude-google-state",
+                    "scope": "replylink",
+                },
+            )
+            login_url = urlparse(auth_res.headers["location"])
+            login_form = await client.get(login_url.path + "?" + login_url.query)
+            assert "Continue with Google" in login_form.text
+            tx_id = re.search(r'name="tx" value="([^"]+)"', login_form.text).group(1)
+
+            google_start = await client.get(f"/mcp/oauth/google?tx={tx_id}")
+            assert google_start.status_code == 302
+            assert google_start.headers["location"].startswith(
+                "https://example.supabase.co/auth/v1/authorize"
+            )
+            assert "provider=google" in google_start.headers["location"]
+            assert google_start.cookies.get("rl_mcp_tx") == tx_id
+
+            callback_res = await client.get(
+                "/mcp/oauth/google/callback?code=supa-google-code-1",
+            )
+            assert callback_res.status_code == 302
+            cb_url = callback_res.headers["location"]
+            assert cb_url.startswith("https://claude.ai/api/mcp/auth_callback")
+            qs = parse_qs(urlparse(cb_url).query)
+            assert qs["state"] == ["claude-google-state"]
+
+            token_res = await client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": qs["code"][0],
+                    "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code_verifier": code_verifier,
+                },
+            )
+            assert token_res.status_code == 200
+            assert "access_token" in token_res.json()
+
+
+@pytest.mark.asyncio
 async def test_mcp_tenant_isolation_blocks_other_users_resources(mcp_auth_env, monkeypatch):
     monkeypatch.setattr(
         mcp_module.AutomationRepository,

@@ -157,6 +157,18 @@ async def mcp_oauth_login(request: Request) -> Response:
     return await oauth_provider.handle_login_page(request)
 
 
+@mcp.custom_route("/mcp/oauth/google", methods=["GET"])
+async def mcp_oauth_google(request: Request) -> Response:
+    """Starts Supabase Google OAuth PKCE flow for MCP login."""
+    return await oauth_provider.handle_google_login(request)
+
+
+@mcp.custom_route("/mcp/oauth/google/callback", methods=["GET"])
+async def mcp_oauth_google_callback(request: Request) -> Response:
+    """Handles Supabase Google OAuth callback and redirects back to the MCP client."""
+    return await oauth_provider.handle_google_callback(request)
+
+
 # ---------------------------------------------------------------------------
 # 3. MCP Tools (Model-Controlled Actions)
 # ---------------------------------------------------------------------------
