@@ -122,20 +122,42 @@ def update_embedding(
 def search_relevant_knowledge(
     user_id: str,
     user_message: str,
-    limit: int = 5
+    limit: int = 5,
+    min_similarity: float = 0.35,
 ):
     """
-    Performs semantic vector search
-    scoped to a single business.
+    Performs semantic vector search scoped to a single business, falling
+    back to lexical keyword matching if embeddings fail or yield no matches.
     """
+    if not (user_message or "").strip():
+        return []
 
-    query_embedding = generate_embedding(
-        user_message,
-        is_query=True
-    )
+    try:
+        query_embedding = generate_embedding(
+            user_message,
+            is_query=True
+        )
+        if query_embedding:
+            results = KnowledgeRepository.semantic_search(
+                user_id=user_id,
+                query_embedding=query_embedding,
+                limit=limit
+            ) or []
+            filtered = [
+                row for row in results
+                if row.get("similarity") is None or float(row["similarity"]) >= min_similarity
+            ]
+            if filtered:
+                return filtered
+    except Exception as exc:
+        print(f"Vector knowledge search failed, falling back to keyword search: {exc}")
 
-    return KnowledgeRepository.semantic_search(
-        user_id=user_id,
-        query_embedding=query_embedding,
-        limit=limit
-    )
+    try:
+        return KnowledgeRepository.keyword_search(
+            user_id=user_id,
+            query=user_message,
+            limit=limit,
+        )
+    except Exception as exc:
+        print(f"Keyword knowledge fallback failed: {exc}")
+        return []

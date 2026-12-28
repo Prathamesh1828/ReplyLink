@@ -3,7 +3,7 @@ import json
 import os
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query, Request
+from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.knowledge import router as knowledge_router
@@ -171,7 +171,7 @@ async def verify_webhook(
 # --------------------------------------------------
 
 @app.post("/webhook")
-async def receive_webhook(request: Request):
+async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
 
     payload = await request.json()
 
@@ -184,10 +184,10 @@ async def receive_webhook(request: Request):
 
     try:
         from app.handlers.webhook_handler import webhook_handler
-        webhook_handler.handle_instagram_webhook(payload)
+        background_tasks.add_task(webhook_handler.handle_instagram_webhook, payload)
 
     except Exception as e:
-        print("\nERROR PROCESSING WEBHOOK")
+        print("\nERROR SCHEDULING WEBHOOK")
         print(str(e))
 
     return {

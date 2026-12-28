@@ -340,8 +340,166 @@ class AutomationService:
                     break
 
     @staticmethod
+    def _fetch_dm_history(instagram_business_id: str, username: str, limit: int = 10) -> list[dict[str, str]]:
+        """
+        Loads recent DM turns between this Instagram user and the AI agent
+        from `automation_runs` in chronological order.
+        """
+        if not username:
+            return []
+        try:
+            runs_res = (
+                supabase.table("automation_runs")
+                .select("keyword, comment, created_at")
+                .eq("instagram_account", instagram_business_id)
+                .eq("username", username)
+                .order("created_at", desc=True)
+                .limit(limit)
+                .execute()
+            )
+            rows = list(reversed(runs_res.data or []))
+            history: list[dict[str, str]] = []
+            for row in rows:
+                content = (row.get("comment") or "").strip()
+                if not content:
+                    continue
+                role = "assistant" if row.get("keyword") == "AI_AGENT_REPLY" else "user"
+                history.append({"role": role, "content": content})
+            return history
+        except Exception as exc:
+            print(f"Error fetching DM history for {username}: {exc}")
+            return []
+
+    @staticmethod
+    def _build_ai_system_prompt(agent_settings: dict, knowledge_results: list[dict]) -> str:
+        persona = agent_settings.get("persona", "You are a helpful assistant.")
+        cal_booking_link = agent_settings.get("cal_booking_link", "")
+        config = agent_settings.get("config", {}) or {}
+
+        ai_goal = config.get("aiGoal", "Sales Assistant")
+        tone = config.get("tone", "Friendly")
+        message_length = config.get("messageLength", "Short")
+        use_emojis = config.get("useEmojis", True)
+
+        emoji_instruction = (
+            "Use emojis naturally."
+            if use_emojis
+            else "Do NOT use any emojis. This is a strict requirement."
+        )
+        length_instruction = {
+            "Short": "Keep your response very short (1-2 sentences maximum). Be concise.",
+            "Medium": "Keep your response medium length (3-4 sentences).",
+            "Detailed": "Provide a clear, detailed response in short paragraphs.",
+        }.get(message_length, "Keep your response short.")
+
+        lead_qual_enabled = config.get("leadQualificationEnabled", False)
+        qual_questions = config.get("qualificationQuestions", [])
+        lead_instruction = ""
+        if lead_qual_enabled and qual_questions:
+            questions_list = ", ".join(qual_questions)
+            lead_instruction = (
+                f"\nLEAD QUALIFICATION: You want to qualify this lead by collecting: {questions_list}. "
+                "Check the conversation history first—do NOT re-ask questions the user already answered. "
+                "Ask ONLY ONE uncollected question at a time naturally, and capture any answers you learn into `lead_data`."
+            )
+
+        few_shot_examples = config.get("fewShotExamples") or []
+        examples_block = ""
+        if isinstance(few_shot_examples, list) and few_shot_examples:
+            formatted = "\n".join(f"- {ex}" for ex in few_shot_examples[:5] if ex)
+            if formatted:
+                examples_block = f"\nBRAND VOICE EXAMPLES (match this style):\n{formatted}"
+
+        if knowledge_results:
+            context = "\n".join(
+                f"Q: {k.get('question', '')}\nA: {k.get('answer', '')}"
+                for k in knowledge_results
+            )
+            knowledge_rule = (
+                "Use ONLY the verified Knowledge Base entries below for business facts, pricing, and policies. "
+                "If a specific detail is missing from the Knowledge Base and conversation history, do NOT invent or guess it."
+            )
+        else:
+            context = "No matching knowledge base entries found."
+            knowledge_rule = (
+                "No Knowledge Base entry matched this query. Do NOT invent prices, policies, links, or guarantees. "
+                "Answer conversationally if it is a greeting/follow-up, ask a clarifying question, or trigger handoff if specific account/product info is needed."
+            )
+
+        cal_instructions = ""
+        if cal_booking_link:
+            formatted_link = (
+                cal_booking_link
+                if cal_booking_link.startswith("http")
+                else f"https://{cal_booking_link}"
+            )
+            cal_instructions = (
+                f"\nBOOKING LINK: {formatted_link} — ONLY share this link if the user explicitly asks to book a call, "
+                "schedule a meeting, or asks for next steps. Output the raw URL with spaces around it (never markdown)."
+            )
+
+        handoff_instructions = ""
+        handoff_settings = config.get("handoffSettings", {})
+        if handoff_settings and handoff_settings.get("triggers"):
+            triggers = handoff_settings.get("triggers", [])
+            conds = []
+            if "support" in triggers:
+                conds.append("asks for support, help, or to speak to a human")
+            if "cannot_answer" in triggers:
+                conds.append("asks a business-specific question you cannot answer from the Knowledge Base")
+            if "frustration" in triggers:
+                conds.append("expresses frustration, anger, or uses profanity")
+            if conds:
+                handoff_instructions = (
+                    f"\nHUMAN HANDOFF: Set `\"handoff\": true` if the user {' or '.join(conds)}."
+                )
+
+        return f"""{persona}
+
+Primary goal: {ai_goal}
+Strict tone: {tone}
+Length: {length_instruction}
+Emojis: {emoji_instruction}{lead_instruction}{examples_block}{cal_instructions}{handoff_instructions}
+
+{knowledge_rule}
+
+--- Knowledge Base ---
+{context}
+----------------------
+
+Respond ONLY with a valid JSON object using this exact schema (plain text in `reply`, no markdown):
+{{
+  "reply": "Your Instagram DM reply to the customer",
+  "handoff": false,
+  "handoff_reason": "",
+  "lead_data": {{}}
+}}"""
+
+    @staticmethod
+    def _record_qualified_lead(user_id: str, username: str, lead_data: dict, qual_questions: list) -> None:
+        if not username or not lead_data:
+            return
+        try:
+            from app.services.lead_service import create_lead
+            create_lead(user_id=user_id, username=username, keyword="AI_AGENT_DM")
+
+            non_empty = {k: v for k, v in lead_data.items() if v is not None and str(v).strip() != ""}
+            if non_empty:
+                target_count = max(1, len(qual_questions)) if qual_questions else len(non_empty)
+                score = min(100, int((len(non_empty) / target_count) * 100))
+                status = "QUALIFIED" if score >= 100 else "IN_PROGRESS"
+                supabase.table("leads").update(
+                    {"status": status, "lead_score": score}
+                ).eq("user_id", user_id).eq("username", username).eq("keyword", "AI_AGENT_DM").execute()
+        except Exception as exc:
+            print(f"Failed to record qualified lead for {username}: {exc}")
+
+    @staticmethod
     def handle_dm(text: str, sender_id: str, instagram_business_id: str, message_id: str, is_echo: bool = False, recipient_id: str = None):
         print(f"Handling DM from (ID: {sender_id}): {text} (is_echo: {is_echo})")
+        if not is_echo and not (text or "").strip():
+            print("Ignoring empty/non-text incoming DM.")
+            return
         
         # 1. Fetch the linked account to get user_id and access_token
         account = account_service.get_account_by_instagram_id(instagram_business_id)
@@ -475,14 +633,14 @@ class AutomationService:
             config = agent_settings.get("config", {})
             activation = config.get("activation", "after_keyword_automation")
             automation_ids = config.get("automation_ids", [])
-            
+
             if not config.get("activation") and config.get("aiTrigger") == "Every Incoming Message":
                 activation = "all_dms"
-                
+
+            from app.services.meta_service import MetaService
+            fetched_username = MetaService.get_user_profile(sender_id, page_access_token) or "Instagram User"
+
             if activation == "after_keyword_automation":
-                from app.services.meta_service import MetaService
-                fetched_username = MetaService.get_user_profile(sender_id, page_access_token)
-                
                 recent_runs_res = supabase.table("automation_runs") \
                     .select("automation_id, automations(automation_type)") \
                     .eq("username", fetched_username) \
@@ -490,34 +648,26 @@ class AutomationService:
                     .order("created_at", desc=True) \
                     .limit(10) \
                     .execute()
-                    
+
                 allowed = False
                 if recent_runs_res.data:
                     for run in recent_runs_res.data:
                         auto_meta = run.get("automations")
                         if auto_meta and isinstance(auto_meta, dict) and auto_meta.get("automation_type") == "ai_agent":
                             continue
-                        
+
                         if run.get("automation_id") in automation_ids:
                             allowed = True
                         break
-                        
+
                 if not allowed:
                     print(f"AI Agent skipped: the most recent automation for user {fetched_username} is not enabled for AI takeover.")
                     return
 
-            persona = agent_settings.get("persona", "You are a helpful assistant.")
             fallback = agent_settings.get("fallback_message", "I am having trouble understanding right now.")
-            cal_booking_link = agent_settings.get("cal_booking_link", "")
-            
-            # Extract advanced config settings
-            ai_goal = config.get("aiGoal", "Sales Assistant")
-            tone = config.get("tone", "Friendly")
             reply_delay = config.get("replyDelay", "Instant")
-            message_length = config.get("messageLength", "Short")
-            use_emojis = config.get("useEmojis", True)
 
-            # Enforce Reply Delay
+            # Enforce Reply Delay (safe in FastAPI BackgroundTasks)
             if reply_delay != "Instant":
                 delay_map = {"2s": 2, "5s": 5, "10s": 10}
                 delay_sec = delay_map.get(reply_delay, 0)
@@ -526,120 +676,72 @@ class AutomationService:
                     print(f"AI Agent applying reply delay of {delay_sec} seconds...")
                     time.sleep(delay_sec)
 
-            # Construct Advanced Persona
-            emoji_instruction = "Use emojis naturally." if use_emojis else "Do NOT use any emojis. This is a strict requirement."
-            length_instruction = {
-                "Short": "Keep your response very short (1-2 sentences maximum). Be concise.",
-                "Medium": "Keep your response medium length (3-4 sentences).",
-                "Detailed": "Provide a detailed response in paragraphs."
-            }.get(message_length, "Keep your response short.")
-            
-            # Lead Qualification Logic
-            lead_qual_enabled = config.get("leadQualificationEnabled", False)
-            qual_questions = config.get("qualificationQuestions", [])
-            lead_instruction = ""
-            
-            if lead_qual_enabled and qual_questions:
-                questions_list = ", ".join(qual_questions)
-                lead_instruction = (
-                    f"\nIMPORTANT LEAD QUALIFICATION: Your primary goal right now is to qualify this lead. "
-                    f"You must ask them for the following information: {questions_list}. "
-                    f"Ask ONLY ONE question at a time in a natural, conversational way. Do not overwhelm them with all questions at once. "
-                    f"Once you have collected all this information, you can proceed with normal assistance."
-                )
-            
-            advanced_persona = f"{persona}\n\nYour primary goal is: {ai_goal}.\nEnsure your tone is strictly: {tone}.\n{length_instruction}\n{emoji_instruction}{lead_instruction}"
-            
-            # Retrieve relevant knowledge
+            # Load recent DM conversation history for multi-turn context
+            history = AutomationService._fetch_dm_history(
+                instagram_business_id=instagram_business_id,
+                username=fetched_username,
+                limit=10,
+            )
+
+            # Enrich short follow-ups (e.g., "how much?") with previous user turn for RAG lookup
+            rag_query = text
+            if len(text.split()) <= 4 and history:
+                prev_user_turns = [h["content"] for h in history if h.get("role") == "user"]
+                if prev_user_turns:
+                    rag_query = f"{prev_user_turns[-1]} {text}"
+
             from app.services.knowledge_service import search_relevant_knowledge
-            from app.services.ai_service import generate_ai_response
-            
-            knowledge_results = search_relevant_knowledge(user_id=user_id, user_message=text, limit=3)
-            
-            context = ""
-            if knowledge_results:
-                context = "\n".join([f"Q: {k['question']}\nA: {k['answer']}" for k in knowledge_results])
-                
-            if not context:
-                context = "No specific knowledge found. Answer generally if possible."
-                
-            cal_instructions = ""
-            if cal_booking_link:
-                formatted_link = cal_booking_link if cal_booking_link.startswith("http") else f"https://{cal_booking_link}"
-                cal_instructions = f"\nYou have a Cal.com booking link available: {formatted_link}. IMPORTANT: ONLY provide this link if the user EXPLICITLY asks to book a call, schedule a meeting, or asks for next steps. Do NOT provide the link proactively in your first message unless they specifically requested a meeting. When you do share it, you MUST output the raw URL {formatted_link} with spaces around it. Do NOT use markdown like [link](url) and do NOT wrap the URL in quotes or brackets."
+            from app.services.ai_service import generate_ai_agent_reply
 
-            # Construct Handoff Instructions
-            handoff_instructions = ""
+            knowledge_results = search_relevant_knowledge(user_id=user_id, user_message=rag_query, limit=3) or []
+            system_prompt = AutomationService._build_ai_system_prompt(agent_settings, knowledge_results)
+
+            ai_result = generate_ai_agent_reply(
+                system_prompt=system_prompt,
+                user_message=text,
+                history=history,
+            )
+
             handoff_settings = config.get("handoffSettings", {})
-            if handoff_settings and handoff_settings.get("triggers"):
-                triggers = handoff_settings.get("triggers", [])
-                conds = []
-                if "support" in triggers:
-                    conds.append("asks for support, help, or to speak to a human")
-                if "cannot_answer" in triggers:
-                    conds.append("you absolutely cannot answer the user's question using the knowledge base")
-                if "frustration" in triggers:
-                    conds.append("the user expresses frustration, anger, or uses profanity")
-                
-                if conds:
-                    handoff_instructions = f"\nIMPORTANT: If {' or '.join(conds)}, you MUST reply with exactly the secret word: [HANDOFF_TRIGGERED]. Do not say anything else in your reply."
+            if ai_result.get("handoff"):
+                print(f"AI triggered Human Handoff for {sender_id}: {ai_result.get('handoff_reason')}")
+                try:
+                    supabase.table("paused_chats").insert({
+                        "instagram_account_id": instagram_business_id,
+                        "sender_id": sender_id,
+                        "user_id": user_id
+                    }).execute()
+                except Exception as e:
+                    print(f"Failed to insert into paused_chats: {e}")
 
-            # Generate AI response
-            prompt = f"""
-{advanced_persona}
-{cal_instructions}
-{handoff_instructions}
+                handoff_fallback = handoff_settings.get("fallbackMessage", fallback)
+                meta_service.send_dm(
+                    recipient_id=sender_id,
+                    message=handoff_fallback,
+                    page_access_token=page_access_token
+                )
+                return
 
-You have the following knowledge base to answer the user's question:
----
-{context}
----
+            if config.get("leadQualificationEnabled") and ai_result.get("lead_data"):
+                AutomationService._record_qualified_lead(
+                    user_id=user_id,
+                    username=fetched_username,
+                    lead_data=ai_result["lead_data"],
+                    qual_questions=config.get("qualificationQuestions", []),
+                )
 
-User's message: "{text}"
-
-If the answer is in the knowledge base, use it to answer. If not, try to be helpful or guide them appropriately based on your persona.
-Do not use markdown.
-"""
-            ai_reply = generate_ai_response(prompt)
-            
+            ai_reply = ai_result.get("reply", "")
             if ai_reply:
-                if "[HANDOFF_TRIGGERED]" in ai_reply.upper():
-                    print(f"AI triggered Human Handoff for {sender_id}")
-                    # 1. Pause chat
-                    try:
-                        supabase.table("paused_chats").insert({
-                            "instagram_account_id": instagram_business_id,
-                            "sender_id": sender_id,
-                            "user_id": user_id
-                        }).execute()
-                    except Exception as e:
-                        print(f"Failed to insert into paused_chats: {e}")
-                    
-                    # 2. Send Fallback Message
-                    handoff_fallback = handoff_settings.get("fallbackMessage", fallback)
-                    meta_service.send_dm(
-                        recipient_id=sender_id,
-                        message=handoff_fallback,
-                        page_access_token=page_access_token
-                    )
-                    return
-
-                # Strip markdown links just in case the LLM disobeys
                 import re
                 ai_reply = re.sub(r'\[.*?\]\((https?://.*?)\)', r' \1 ', ai_reply)
-                
+
                 print(f"AI Agent generated reply: {ai_reply}")
                 meta_service.send_dm(
                     recipient_id=sender_id,
                     message=ai_reply,
                     page_access_token=page_access_token
                 )
-                
-                # Fetch username for logging
-                from app.services.meta_service import MetaService
-                fetched_username = MetaService.get_user_profile(sender_id, page_access_token) or "Instagram User"
-                
-                # Get or create a proxy automation for the AI Agent
+
                 ai_auto_res = supabase.table("automations").select("id").eq("user_id", user_id).eq("automation_type", "ai_agent").execute()
                 if ai_auto_res.data:
                     ai_automation_id = ai_auto_res.data[0]["id"]
@@ -656,8 +758,7 @@ Do not use markdown.
                         "link": ""
                     }).execute()
                     ai_automation_id = new_auto.data[0]["id"]
-                
-                # Log to automation_runs
+
                 run_data = {
                     "automation_id": ai_automation_id,
                     "comment_id": message_id,
@@ -669,7 +770,7 @@ Do not use markdown.
                     "dm_sent": True,
                     "public_reply_sent": False
                 }
-                
+
                 supabase.table("automation_runs").insert(run_data).execute()
             else:
                 meta_service.send_dm(

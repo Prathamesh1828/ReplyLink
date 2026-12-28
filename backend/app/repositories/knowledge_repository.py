@@ -132,3 +132,36 @@ class KnowledgeRepository:
         )
 
         return response.data
+
+    @staticmethod
+    def keyword_search(
+        user_id: str,
+        query: str,
+        limit: int = 5
+    ):
+        """
+        Lightweight lexical fallback over a user's knowledge base when
+        vector embeddings are unavailable or return no matches.
+        """
+        entries = KnowledgeRepository.get_all_by_user(user_id) or []
+        tokens = {
+            tok.strip(".,?!\"'()[]{}:;").lower()
+            for tok in (query or "").split()
+            if len(tok.strip(".,?!\"'()[]{}:;")) >= 3
+        }
+        if not tokens:
+            return []
+
+        scored: list[tuple[int, dict]] = []
+        for entry in entries:
+            haystack = " ".join([
+                str(entry.get("question") or ""),
+                str(entry.get("aliases") or ""),
+                str(entry.get("answer") or ""),
+            ]).lower()
+            hits = sum(1 for tok in tokens if tok in haystack)
+            if hits > 0:
+                scored.append((hits, entry))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in scored[:limit]]

@@ -26,7 +26,7 @@ ReplyLink/
 │   │   ├── repositories/   # Supabase data-access layer
 │   │   ├── schemas/        # Pydantic models
 │   │   ├── services/       # Business logic (AI, embeddings, Meta API, automation engine)
-│   │   ├── tests/          # Pytest suites (including test_mcp_server.py)
+│   │   ├── tests/          # Pytest suites (test_mcp_server.py, test_ai_agent_pipeline.py)
 │   │   ├── main.py         # FastAPI app + mounted MCP Streamable HTTP server (/mcp)
 │   │   ├── mcp_server.py   # ReplyLink MCP Server (Tools, Resources, Prompts, stdio & HTTP)
 │   │   └── mcp_oauth.py    # OAuth 2.1 + PKCE + DCR + Google/Email login provider
@@ -35,6 +35,18 @@ ReplyLink/
 ├── frontend/               # Next.js web dashboard
 └── SYSTEM_DESIGN.md
 ```
+
+---
+
+## AI DM Agent Pipeline
+
+ReplyLink's Instagram DM AI agent (`backend/app/services/automation_service.py` + `ai_service.py`) uses **Groq (`llama-3.3-70b-versatile`)** with:
+
+- **Multi-Turn Conversation Memory:** Loads recent incoming DMs (`AI_AGENT_DM`) and outgoing replies (`AI_AGENT_REPLY`) from `automation_runs` so follow-up questions and step-by-step lead qualification retain thread context.
+- **Role-Separated System Prompts & Few-Shot Voice:** Separates `system` instructions, RAG knowledge, and optional `fewShotExamples` (in `ai_agents.config`) from `user`/`assistant` turns, with strict anti-hallucination rules when no FAQ matches.
+- **Structured JSON Responses:** Returns `{reply, handoff, handoff_reason, lead_data}` for reliable human handoffs (`paused_chats`) and automatic lead capture/scoring (`IN_PROGRESS` → `QUALIFIED`) in `leads`.
+- **Resilient RAG Lookup:** Combines HuggingFace `bge-base-en-v1.5` vector search (`api-inference` + `router.huggingface.co` fallback) with context-enriched short-query expansion and an automatic lexical keyword fallback (`KnowledgeRepository.keyword_search`).
+- **Non-Blocking Meta Webhooks:** `POST /webhook` dispatches event handling via FastAPI `BackgroundTasks` so Meta receives an immediate `200 OK` without duplicate retries.
 
 ---
 
@@ -163,8 +175,8 @@ npm run dev
 
 ## Running Tests
 
-Run the MCP test suite from `backend/`:
+Run the automated test suites from `backend/`:
 
 ```powershell
-python -m pytest app/tests/test_mcp_server.py -v
+python -m pytest app/tests/test_ai_agent_pipeline.py app/tests/test_mcp_server.py -v
 ```
