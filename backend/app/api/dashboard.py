@@ -1,7 +1,6 @@
-from fastapi import APIRouter, Header, HTTPException, Depends
-from typing import Dict, Any, List, Optional
+from datetime import datetime, timedelta, timezone
+from fastapi import APIRouter, HTTPException, Depends
 from app.services.supabase_service import supabase
-
 from app.core.dependencies import get_current_user
 
 router = APIRouter(
@@ -9,20 +8,30 @@ router = APIRouter(
     tags=["Dashboard"]
 )
 
+
 @router.get("/stats")
 async def get_dashboard_stats(user_id: str = Depends(get_current_user)):
     """Returns top-level aggregate statistics for the dashboard."""
     try:
         automations = supabase.table("automations").select("id, runs_count, clicks_count").eq("user_id", user_id).execute()
-        
-        total_automations = len(automations.data)
-        messages_sent = sum(a.get("runs_count", 0) for a in automations.data)
-        link_clicks = sum(a.get("clicks_count", 0) for a in automations.data)
-        
-        # We define conversations started as roughly equivalent to messages sent right now
-        # until a separate webhooks logic specifically marks them.
-        conversations_started = messages_sent
-        
+        rows = automations.data or []
+
+        total_automations = len(rows)
+        messages_sent = sum((a.get("runs_count") or 0) for a in rows)
+        link_clicks = sum((a.get("clicks_count") or 0) for a in rows)
+
+        conversations_started = 0
+        auto_ids = [a["id"] for a in rows]
+        if auto_ids:
+            runs_res = (
+                supabase.table("automation_runs")
+                .select("username")
+                .in_("automation_id", auto_ids)
+                .execute()
+            )
+            unique_users = {r.get("username") for r in (runs_res.data or []) if r.get("username")}
+            conversations_started = len(unique_users)
+
         return {
             "total_automations": total_automations,
             "messages_sent": messages_sent,
@@ -33,23 +42,22 @@ async def get_dashboard_stats(user_id: str = Depends(get_current_user)):
         print(f"Error fetching stats: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
 
+
 @router.get("/activity")
 async def get_recent_activity(user_id: str = Depends(get_current_user)):
     """Returns the most recent automation runs for the activity feed."""
     try:
-        # Get all automations for the user first to map IDs to names
         autos_res = supabase.table("automations").select("id, name, automation_type").eq("user_id", user_id).execute()
-        autos_map = {a["id"]: a for a in autos_res.data}
-        
+        autos_map = {a["id"]: a for a in (autos_res.data or [])}
+
         if not autos_map:
             return []
-            
-        # Fetch the most recent 10 runs across all user's automations
+
         auto_ids = list(autos_map.keys())
         runs_res = supabase.table("automation_runs").select("*").in_("automation_id", auto_ids).order("created_at", desc=True).limit(10).execute()
-        
+
         activities = []
-        for run in runs_res.data:
+        for run in (runs_res.data or []):
             auto = autos_map.get(run["automation_id"], {})
             activities.append({
                 "id": run["id"],
@@ -61,35 +69,48 @@ async def get_recent_activity(user_id: str = Depends(get_current_user)):
                 "comment": run.get("comment", ""),
                 "keyword": run.get("keyword", "")
             })
-            
+
         return activities
     except Exception as e:
         print(f"Error fetching activity: {e}")
         return []
 
+
 @router.get("/chart")
 async def get_chart_data(user_id: str = Depends(get_current_user)):
-    """Returns aggregated chart data for message trends."""
-    # Since we aren't tracking historical daily aggregates natively in Supabase right now,
-    # we'll return a simple static structure with dynamic totals to populate the chart.
-    # In a full production system, you would group `automation_runs` by day.
-    
-    # We will simulate the last 7 days based on the total messages sent.
+    """Returns actual daily automation run counts over the last 7 UTC days."""
     try:
-        automations = supabase.table("automations").select("runs_count").eq("user_id", user_id).execute()
-        total = sum(a.get("runs_count", 0) for a in automations.data)
-        
-        from datetime import datetime, timedelta
+        today = datetime.now(timezone.utc).date()
+        start_date = today - timedelta(days=6)
+        day_counts = {
+            (start_date + timedelta(days=offset)).isoformat(): 0
+            for offset in range(7)
+        }
+
+        autos_res = supabase.table("automations").select("id").eq("user_id", user_id).execute()
+        auto_ids = [a["id"] for a in (autos_res.data or [])]
+
+        if auto_ids:
+            start_iso = f"{start_date.isoformat()}T00:00:00+00:00"
+            runs_res = (
+                supabase.table("automation_runs")
+                .select("created_at")
+                .in_("automation_id", auto_ids)
+                .gte("created_at", start_iso)
+                .execute()
+            )
+            for run in (runs_res.data or []):
+                created_at = str(run.get("created_at") or "")
+                date_key = created_at[:10]
+                if date_key in day_counts:
+                    day_counts[date_key] += 1
+
         data = []
-        for i in range(6, -1, -1):
-            date = datetime.now() - timedelta(days=i)
-            # Just distribute total runs randomly over 7 days for visual display, 
-            # with today getting slightly more.
-            import random
-            val = int(total / 7) + random.randint(-2, 2) if total > 10 else (total if i == 0 else 0)
+        for offset in range(7):
+            day = start_date + timedelta(days=offset)
             data.append({
-                "name": date.strftime("%b %d"),
-                "total": max(0, val)
+                "name": day.strftime("%b %d"),
+                "total": day_counts[day.isoformat()],
             })
         return data
     except Exception as e:

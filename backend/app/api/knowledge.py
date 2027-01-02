@@ -1,5 +1,7 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from app.core.dependencies import get_current_user
+from app.repositories.knowledge_repository import KnowledgeRepository
 from app.schemas.knowledge import (
     KnowledgeCreate,
     KnowledgeUpdate,
@@ -22,7 +24,7 @@ router = APIRouter(
     "",
     response_model=KnowledgeListResponse
 )
-def get_all_knowledge(user_id: str):
+def get_all_knowledge(user_id: str = Depends(get_current_user)):
 
     knowledge = knowledge_service.get_all_knowledge(user_id)
 
@@ -45,10 +47,14 @@ def get_all_knowledge(user_id: str):
     "/{knowledge_id}",
     response_model=KnowledgeResponse
 )
-def get_knowledge_by_id(knowledge_id: str):
+def get_knowledge_by_id(
+    knowledge_id: str,
+    user_id: str = Depends(get_current_user),
+):
 
-    knowledge = knowledge_service.get_knowledge_by_id(
-        knowledge_id
+    knowledge = KnowledgeRepository.get_by_id_for_user(
+        knowledge_id=knowledge_id,
+        user_id=user_id,
     )
 
     if knowledge is None:
@@ -70,8 +76,8 @@ def get_knowledge_by_id(knowledge_id: str):
     status_code=201
 )
 def create_knowledge(
-    user_id: str,
     knowledge: KnowledgeCreate,
+    user_id: str = Depends(get_current_user),
 ):
 
     result = knowledge_service.create_knowledge(
@@ -101,10 +107,12 @@ def create_knowledge(
 def update_knowledge(
     knowledge_id: str,
     knowledge: KnowledgeUpdate,
+    user_id: str = Depends(get_current_user),
 ):
 
-    existing = knowledge_service.get_knowledge_by_id(
-        knowledge_id
+    existing = KnowledgeRepository.get_by_id_for_user(
+        knowledge_id=knowledge_id,
+        user_id=user_id,
     )
 
     if existing is None:
@@ -116,7 +124,7 @@ def update_knowledge(
     result = knowledge_service.update_knowledge(
         knowledge_id=knowledge_id,
         question=knowledge.question or existing["question"],
-        aliases=knowledge.aliases or existing["aliases"],
+        aliases=knowledge.aliases if knowledge.aliases is not None else existing["aliases"],
         answer=knowledge.answer or existing["answer"],
     )
 
@@ -137,7 +145,21 @@ def update_knowledge(
     "/{knowledge_id}",
     status_code=200
 )
-def delete_knowledge(knowledge_id: str):
+def delete_knowledge(
+    knowledge_id: str,
+    user_id: str = Depends(get_current_user),
+):
+
+    existing = KnowledgeRepository.get_by_id_for_user(
+        knowledge_id=knowledge_id,
+        user_id=user_id,
+    )
+
+    if existing is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Knowledge not found"
+        )
 
     deleted = knowledge_service.delete_knowledge(
         knowledge_id

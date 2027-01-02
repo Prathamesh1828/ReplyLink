@@ -21,18 +21,19 @@ ReplyLink/
 ├── backend/
 │   ├── app/
 │   │   ├── api/            # REST endpoints (automations, knowledge, ai_agents, contacts, dashboard, auth)
-│   │   ├── core/           # Config, JWT dependencies, security
-│   │   ├── handlers/       # Meta webhook event routers & handlers
+│   │   ├── core/           # Config, JWT dependencies
+│   │   ├── handlers/       # Meta webhook event handler
 │   │   ├── repositories/   # Supabase data-access layer
 │   │   ├── schemas/        # Pydantic models
 │   │   ├── services/       # Business logic (AI, embeddings, Meta API, automation engine)
-│   │   ├── tests/          # Pytest suites (test_mcp_server.py, test_ai_agent_pipeline.py)
+│   │   ├── tests/          # Pytest suites (test_mcp_server.py, test_ai_agent_pipeline.py, test_security_and_dashboard.py)
 │   │   ├── main.py         # FastAPI app + mounted MCP Streamable HTTP server (/mcp)
 │   │   ├── mcp_server.py   # ReplyLink MCP Server (Tools, Resources, Prompts, stdio & HTTP)
 │   │   └── mcp_oauth.py    # OAuth 2.1 + PKCE + DCR + Google/Email login provider
 │   ├── Dockerfile
 │   └── requirements.txt
 ├── frontend/               # Next.js web dashboard
+├── supabase/               # PostgreSQL + pgvector schema, match_knowledge RPC, and RLS policies
 └── SYSTEM_DESIGN.md
 ```
 
@@ -155,6 +156,7 @@ META_APP_ID=your-meta-app-id
 META_APP_SECRET=your-meta-app-secret
 META_REDIRECT_URI=http://localhost:8000/api/auth/meta/callback
 GROQ_API_KEY=your-groq-api-key
+HF_TOKEN=your-huggingface-api-token
 
 # MCP Server (Optional / Production)
 MCP_OAUTH_SECRET=your-random-32-byte-secret
@@ -178,5 +180,5 @@ npm run dev
 Run the automated test suites from `backend/`:
 
 ```powershell
-python -m pytest app/tests/test_ai_agent_pipeline.py app/tests/test_mcp_server.py -v
+python -m pytest app/tests/ -v
 ```

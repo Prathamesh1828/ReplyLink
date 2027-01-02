@@ -3,27 +3,53 @@
 import { useEffect, useState } from "react"
 import { Card, CardHeader } from "@/components/ui/card"
 import { Users, MessageSquare, Wand2, AlertTriangle } from "lucide-react"
+import { createClient } from "@/utils/supabase/client"
 
 export default function BillingPage() {
   const maxContacts = 10;
   const maxMessages = 100;
   const maxAutomations = 5;
-  
-  // Dummy usage data for demonstration
-  const [contactsUsed, setContactsUsed] = useState(2);
-  const [messagesUsed, setMessagesUsed] = useState(11);
+
+  const [contactsUsed, setContactsUsed] = useState(0);
+  const [messagesUsed, setMessagesUsed] = useState(0);
   const [automationsUsed, setAutomationsUsed] = useState(0);
+  const supabase = createClient();
 
   useEffect(() => {
     async function fetchData() {
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || 'http://127.0.0.1:8000'}/api/automations/`);
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          setAutomationsUsed(data.length);
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session) return;
+
+        const baseUrl = process.env.NEXT_PUBLIC_BACKEND_URL || 'http://127.0.0.1:8000';
+        const headers = { Authorization: `Bearer ${session.access_token}` };
+
+        const [autosRes, statsRes, contactsRes] = await Promise.all([
+          fetch(`${baseUrl}/api/automations/`, { headers }),
+          fetch(`${baseUrl}/api/dashboard/stats`, { headers }),
+          fetch(`${baseUrl}/api/contacts`, { headers }),
+        ]);
+
+        if (autosRes.ok) {
+          const autos = await autosRes.json();
+          if (Array.isArray(autos)) {
+            setAutomationsUsed(autos.length);
+          }
+        }
+        if (statsRes.ok) {
+          const stats = await statsRes.json();
+          if (typeof stats?.messages_sent === "number") {
+            setMessagesUsed(stats.messages_sent);
+          }
+        }
+        if (contactsRes.ok) {
+          const contacts = await contactsRes.json();
+          if (Array.isArray(contacts)) {
+            setContactsUsed(contacts.length);
+          }
         }
       } catch (err) {
-        console.error("Failed to fetch automations count", err);
+        console.error("Failed to fetch billing usage", err);
       }
     }
     fetchData();

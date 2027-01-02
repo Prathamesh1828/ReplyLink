@@ -1,8 +1,10 @@
+import hashlib
+import hmac
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import httpx2
+import httpx
 import pytest
 
 from app.main import app
@@ -318,6 +320,7 @@ def test_handle_dm_structured_handoff_pauses_chat_and_sends_fallback(monkeypatch
 async def test_webhook_runs_in_background_tasks(monkeypatch):
     from app.handlers import webhook_handler as wh_mod
 
+    monkeypatch.setenv("META_APP_SECRET", "test-meta-secret")
     processed = []
     monkeypatch.setattr(
         wh_mod.webhook_handler,
@@ -325,12 +328,104 @@ async def test_webhook_runs_in_background_tasks(monkeypatch):
         lambda payload: processed.append(payload),
     )
 
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app),
+    body = json.dumps({"entry": [{"id": "ig-1"}]}).encode("utf-8")
+    sig = "sha256=" + hmac.new(b"test-meta-secret", body, hashlib.sha256).hexdigest()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
         base_url="http://testserver",
     ) as client:
-        res = await client.post("/webhook", json={"entry": [{"id": "ig-1"}]})
+        bad_res = await client.post("/webhook", content=body, headers={"Content-Type": "application/json"})
+        assert bad_res.status_code == 403
+
+        res = await client.post(
+            "/webhook",
+            content=body,
+            headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig},
+        )
         assert res.status_code == 200
         assert res.json() == {"status": "received"}
 
     assert processed == [{"entry": [{"id": "ig-1"}]}]
+
+
+def test_build_ai_system_prompt_supports_ui_handoff_triggers():
+    prompt = AutomationService._build_ai_system_prompt(
+        agent_settings={
+            "persona": "Sales bot",
+            "config": {
+                "humanHandoffEnabled": True,
+                "humanHandoffTriggers": ["User requests pricing", "User asks for a human"],
+            },
+        },
+        knowledge_results=[],
+    )
+    assert "HUMAN HANDOFF" in prompt
+    assert "pricing" in prompt
+    assert "speak to a human" in prompt
+
+
+def test_handle_dm_respects_conversation_memory_disabled(monkeypatch):
+    from app.services import automation_service as auto_mod
+
+    captured_ai_call = {}
+    history_calls = []
+
+    monkeypatch.setattr(
+        auto_mod.account_service,
+        "get_account_by_instagram_id",
+        lambda _ig: {"user_id": "user-1", "page_access_token": "tok"},
+    )
+    monkeypatch.setattr(auto_mod.AutomationRepository, "get_active_automations_by_user", lambda _u: [])
+    monkeypatch.setattr("app.services.meta_service.MetaService.get_user_profile", lambda *_a, **_kw: "carol")
+    monkeypatch.setattr(auto_mod.meta_service, "send_dm", lambda **_kw: True)
+    monkeypatch.setattr("app.services.knowledge_service.search_relevant_knowledge", lambda **_kw: [])
+    monkeypatch.setattr(
+        AutomationService,
+        "_fetch_dm_history",
+        lambda **_kw: history_calls.append(True) or [{"role": "user", "content": "old"}],
+    )
+
+    def fake_agent_reply(**kwargs):
+        captured_ai_call.update(kwargs)
+        return {"reply": "Hi!", "handoff": False, "handoff_reason": "", "lead_data": {}}
+
+    monkeypatch.setattr("app.services.ai_service.generate_ai_agent_reply", fake_agent_reply)
+
+    mock_supabase = MagicMock()
+
+    def table_side_effect(name: str):
+        q = MagicMock()
+        q.select.return_value = q
+        q.eq.return_value = q
+        q.insert.return_value = q
+        if name == "ai_agents":
+            q.execute.return_value = SimpleNamespace(
+                data=[
+                    {
+                        "is_active": True,
+                        "persona": "Helper",
+                        "fallback_message": "Fallback",
+                        "config": {"activation": "all_dms", "conversationMemory": False},
+                    }
+                ]
+            )
+        elif name == "automations":
+            q.execute.return_value = SimpleNamespace(data=[{"id": "ai-auto-1"}])
+        else:
+            q.execute.return_value = SimpleNamespace(data=[])
+        return q
+
+    mock_supabase.table.side_effect = table_side_effect
+    monkeypatch.setattr(auto_mod, "supabase", mock_supabase)
+
+    AutomationService.handle_dm(
+        text="Hello",
+        sender_id="sender-3",
+        instagram_business_id="ig-1",
+        message_id="mid-4",
+        is_echo=False,
+    )
+
+    assert history_calls == []
+    assert captured_ai_call["history"] == []

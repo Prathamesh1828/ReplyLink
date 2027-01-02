@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
-import httpx2
+import httpx
 import jwt
 from mcp.server.auth.handlers.authorize import construct_redirect_uri
 from mcp.server.auth.provider import (
@@ -236,7 +236,7 @@ class ReplyLinkOAuthProvider(
         # Support Client ID Metadata Documents (CIMD), e.g., Claude's HTTPS client_id URL
         if _is_safe_cimd_url(client_id):
             try:
-                async with httpx2.AsyncClient(timeout=5.0) as client:
+                async with httpx.AsyncClient(timeout=5.0) as client:
                     resp = await client.get(client_id)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -486,7 +486,7 @@ class ReplyLinkOAuthProvider(
         if not supabase_url or not supabase_key:
             raise ValueError("Supabase credentials are not configured.")
 
-        async with httpx2.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 f"{supabase_url}/auth/v1/token?grant_type=password",
                 headers={
@@ -550,7 +550,7 @@ class ReplyLinkOAuthProvider(
         if not supabase_url or not supabase_key:
             raise ValueError("Supabase credentials are not configured.")
 
-        async with httpx2.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
                 f"{supabase_url}/auth/v1/token?grant_type=pkce",
                 headers={

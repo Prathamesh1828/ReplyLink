@@ -440,19 +440,28 @@ class AutomationService:
 
         handoff_instructions = ""
         handoff_settings = config.get("handoffSettings", {})
+        conds = []
         if handoff_settings and handoff_settings.get("triggers"):
             triggers = handoff_settings.get("triggers", [])
-            conds = []
             if "support" in triggers:
                 conds.append("asks for support, help, or to speak to a human")
             if "cannot_answer" in triggers:
                 conds.append("asks a business-specific question you cannot answer from the Knowledge Base")
             if "frustration" in triggers:
                 conds.append("expresses frustration, anger, or uses profanity")
-            if conds:
-                handoff_instructions = (
-                    f"\nHUMAN HANDOFF: Set `\"handoff\": true` if the user {' or '.join(conds)}."
-                )
+        elif config.get("humanHandoffEnabled") and config.get("humanHandoffTriggers"):
+            ui_trigger_map = {
+                "User requests pricing": "asks for pricing or quotes not covered in the Knowledge Base",
+                "User wants a demo": "asks to book or see a demo",
+                "User asks for a human": "asks for support or to speak to a human",
+                "AI confidence is low": "asks a business-specific question you cannot answer confidently from the Knowledge Base",
+            }
+            for trigger in config.get("humanHandoffTriggers", []):
+                conds.append(ui_trigger_map.get(trigger, str(trigger).lower()))
+        if conds:
+            handoff_instructions = (
+                f"\nHUMAN HANDOFF: Set `\"handoff\": true` if the user {' or '.join(conds)}."
+            )
 
         return f"""{persona}
 
@@ -676,11 +685,16 @@ Respond ONLY with a valid JSON object using this exact schema (plain text in `re
                     print(f"AI Agent applying reply delay of {delay_sec} seconds...")
                     time.sleep(delay_sec)
 
-            # Load recent DM conversation history for multi-turn context
-            history = AutomationService._fetch_dm_history(
-                instagram_business_id=instagram_business_id,
-                username=fetched_username,
-                limit=10,
+            # Load recent DM conversation history when memory is enabled
+            use_memory = config.get("conversationMemory", True)
+            history = (
+                AutomationService._fetch_dm_history(
+                    instagram_business_id=instagram_business_id,
+                    username=fetched_username,
+                    limit=10,
+                )
+                if use_memory
+                else []
             )
 
             # Enrich short follow-ups (e.g., "how much?") with previous user turn for RAG lookup
@@ -714,7 +728,7 @@ Respond ONLY with a valid JSON object using this exact schema (plain text in `re
                 except Exception as e:
                     print(f"Failed to insert into paused_chats: {e}")
 
-                handoff_fallback = handoff_settings.get("fallbackMessage", fallback)
+                handoff_fallback = handoff_settings.get("fallbackMessage") or fallback
                 meta_service.send_dm(
                     recipient_id=sender_id,
                     message=handoff_fallback,

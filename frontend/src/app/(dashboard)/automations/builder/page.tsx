@@ -250,7 +250,7 @@ export default function AutomationBuilderPage() {
   }, [state.postSelection, state.automation_type])
   const [isSaving, setIsSaving] = useState(false)
 
-  const saveAutomation = async () => {
+  const saveAutomation = async (status: "Active" | "Draft" = "Active") => {
     setIsSaving(true)
     try {
       const { data: { session } } = await supabase.auth.getSession();
@@ -270,11 +270,11 @@ export default function AutomationBuilderPage() {
           'Authorization': `Bearer ${session.access_token}`
         },
         body: JSON.stringify({
-          name: state.automationName,
-          automation_type: state.automation_type || 'dm_reply',
-          status: 'Active',
+          name: state.automationName || "link",
+          automation_type: state.automation_type || 'auto_dm_comments',
+          status,
           config: state,
-          active: true
+          active: status === "Active"
         })
       })
       if (res.ok) {
@@ -365,7 +365,7 @@ export default function AutomationBuilderPage() {
               </div>
             </div>
             
-            <Button onClick={saveAutomation} disabled={isSaving} className="bg-indigo-600 hover:bg-indigo-700 text-white">
+            <Button onClick={() => saveAutomation("Active")} disabled={isSaving} className="bg-indigo-600 hover:bg-indigo-700 text-white">
               {isSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Check className="w-4 h-4 mr-2" />}
               Publish Automation
             </Button>
@@ -1087,68 +1087,16 @@ export default function AutomationBuilderPage() {
            <div className="max-w-2xl mx-auto flex gap-4">
              <Button 
                variant="outline" 
+               disabled={isSaving}
                className="flex-1 bg-background hover:bg-slate-50"
-               onClick={async () => {
-                 const params = new URLSearchParams(window.location.search)
-                 const editId = params.get('id')
-                 
-                 const payload = {
-                   name: state.automationName || "link",
-                   automation_type: state.automation_type || "auto_dm_comments",
-                   status: "Draft",
-                   config: state,
-                   active: false
-                 }
-                 
-                 try {
-                   const method = editId ? "PUT" : "POST"
-                   const url = editId 
-                     ? `${process.env.NEXT_PUBLIC_BACKEND_URL || 'http://127.0.0.1:8000'}/api/automations/${editId}` 
-                     : `${process.env.NEXT_PUBLIC_BACKEND_URL || 'http://127.0.0.1:8000'}/api/automations/`
-                     
-                   const res = await fetch(url, {
-                     method,
-                     headers: { "Content-Type": "application/json" },
-                     body: JSON.stringify(payload)
-                   })
-                   if (res.ok) router.push('/automations')
-                 } catch (err) {
-                   console.error("Failed to save automation", err)
-                 }
-               }}
+               onClick={() => saveAutomation("Draft")}
              >
                Save as Draft
              </Button>
              <Button 
+               disabled={isSaving}
                className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white shadow-md"
-               onClick={async () => {
-                 const params = new URLSearchParams(window.location.search)
-                 const editId = params.get('id')
-                 
-                 const payload = {
-                   name: state.automationName || "link",
-                   automation_type: state.automation_type || "auto_dm_comments",
-                   status: "Active",
-                   config: state,
-                   active: true
-                 }
-                 
-                 try {
-                   const method = editId ? "PUT" : "POST"
-                   const url = editId 
-                     ? `${process.env.NEXT_PUBLIC_BACKEND_URL || 'http://127.0.0.1:8000'}/api/automations/${editId}` 
-                     : `${process.env.NEXT_PUBLIC_BACKEND_URL || 'http://127.0.0.1:8000'}/api/automations/`
-                     
-                   const res = await fetch(url, {
-                     method,
-                     headers: { "Content-Type": "application/json" },
-                     body: JSON.stringify(payload)
-                   })
-                   if (res.ok) router.push('/automations')
-                 } catch (err) {
-                   console.error("Failed to save automation", err)
-                 }
-               }}
+               onClick={() => saveAutomation("Active")}
              >
                <Play className="w-4 h-4 mr-2" /> Activate
              </Button>

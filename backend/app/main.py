@@ -1,10 +1,14 @@
 from contextlib import asynccontextmanager
+import hashlib
+import hmac
 import json
 import os
 
 from dotenv import load_dotenv
-from fastapi import BackgroundTasks, FastAPI, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.dependencies import get_current_user
 
 from app.api.knowledge import router as knowledge_router
 from app.api.automations import router as automations_router
@@ -94,19 +98,24 @@ def home():
     }
 
 @app.get("/subscribe-pages")
-def subscribe_pages():
-    """Manually subscribe all connected Facebook Pages to the app's webhooks."""
+def subscribe_pages(user_id: str = Depends(get_current_user)):
+    """Manually subscribe the authenticated user's connected Facebook Pages to webhooks."""
     from app.services.supabase_service import supabase
-    from app.services.meta_service import meta_service
-    
-    accounts = supabase.table("connected_accounts").select("*").eq("active", True).execute()
+
+    accounts = (
+        supabase.table("connected_accounts")
+        .select("*")
+        .eq("user_id", user_id)
+        .eq("active", True)
+        .execute()
+    )
     results = []
-    
-    for acc in accounts.data:
+
+    for acc in accounts.data or []:
         page_id = acc.get("facebook_page_id")
         token = acc.get("page_access_token")
         ig_id = acc.get("instagram_account_id")
-        
+
         if page_id and token:
             url = f"https://graph.facebook.com/v19.0/{page_id}/subscribed_apps"
             params = {
@@ -136,7 +145,7 @@ def subscribe_pages():
                 "subscribed": False,
                 "error": "Missing page_id or token"
             })
-    
+
     return {"results": results}
 
 # --------------------------------------------------
@@ -172,8 +181,20 @@ async def verify_webhook(
 
 @app.post("/webhook")
 async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
+    raw_body = await request.body()
 
-    payload = await request.json()
+    app_secret = os.getenv("META_APP_SECRET")
+    if app_secret:
+        sig_header = request.headers.get("X-Hub-Signature-256", "")
+        expected_sig = "sha256=" + hmac.new(
+            app_secret.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        if not sig_header or not hmac.compare_digest(sig_header, expected_sig):
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
+    payload = json.loads(raw_body.decode("utf-8"))
 
     print("\n" + "=" * 60)
     print("INSTAGRAM WEBHOOK EVENT RECEIVED")

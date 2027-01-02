@@ -49,7 +49,7 @@ export default function PrivacyPolicyPage() {
           <section>
             <h2 className="scroll-m-20 pb-2 text-2xl font-semibold tracking-tight border-b mt-10 mb-4">4. Third-Party Access</h2>
             <p>
-              We use OpenAI's API to process AI responses if you enable the AI Agent feature. Your messages are sent securely to OpenAI strictly for generating replies and are not used to train public models. We do not sell or share your data with any other third parties.
+              We use Groq (LLM inference) and HuggingFace (text embeddings) to process AI responses and knowledge-base retrieval if you enable the AI Agent feature. Your messages are sent securely strictly for generating replies and are not sold or shared with other third parties.
             </p>
           </section>
 
